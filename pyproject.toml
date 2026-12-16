@@ -50,3 +50,11 @@ dev = [
 
 [project.urls]
 Homepage = "https://github.com/yourusername/scritmo"
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-m 'not paper and not slow'"
+markers = [
+    "paper: rebuilds the published result files; needs context_repo next to this repo",
+    "slow: retrains paper simulations on the GPU",
+]
