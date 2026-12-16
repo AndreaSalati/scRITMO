@@ -11,7 +11,7 @@ import scritmo as sr
 from scritmo import compute_posterior_mean, optimal_shift, rh
 from scritmo.library_size import library_size
 
-from ..utils import assemble_mp, resolve_device
+from ..utils import assemble_mp, nmp, resolve_device
 from functools import partial
 import pandas as pd
 from scritmo import Beta
@@ -190,6 +190,8 @@ def fit_model(
     true_phase=None,
     n_theta_post=24,
     posterior_cell_chunk=None,
+    engine="mle",
+    engine_options=None,
 ):
     """
     Fit an unbuilt :class:`~scritmo.ml.model.scritmo.Scritmo` to ``adata``.
@@ -299,13 +301,36 @@ def fit_model(
         learning_rate=learning_rate,
     )
 
-    if true_phase is not None and not model.fixed_cell_mode:
+    if engine != "mle":
+        from ..bayes.draws import GeneDraws, set_parameters
+        from ..bayes.engines import fit_engine
+
+        target, flat, info = fit_engine(
+            model, data_c, engine, template_phase=mp["params_g"]["phase"].values,
+            **(engine_options or {}),
+        )
+        values = {n: nmp(x) for n, x in target.split(flat).items()}
+        model.draws_ = GeneDraws(values, model.genes, engine, info)
+        set_parameters(model, model.draws_.mean())
+        losses, mad_epochs = -info.get("elbo", np.empty(0)) / adata.n_obs, None
+    elif true_phase is not None and not model.fixed_cell_mode:
         losses, mad_epochs = train_fn(true_phase=true_phase)
     else:
         losses = train_fn()
         mad_epochs = None
     model.losses_ = losses
     model.mad_epochs_ = mad_epochs
+
+    if engine != "mle":
+        # while still on the training device: phases averaged over the draws
+        from ..bayes import draws as bd
+
+        bd.measure_shift(model, model.draws_, data_c, model.counts,
+                         cell_chunk=posterior_cell_chunk)
+        over_draws = bd.phase_statistics(*bd.cell_posteriors_over_draws(
+            model, model.draws_, data_c, model.counts, n_theta_post,
+            cell_chunk=posterior_cell_chunk,
+        ))
 
     # move the model to "cpu"
     model.to("cpu")
@@ -319,6 +344,9 @@ def fit_model(
         model.get_inferred_phases(
             data_c, y_u=data_u_c, n_theta=n_theta_post, cell_chunk=posterior_cell_chunk
         )
+
+    if engine != "mle":
+        model.__dict__.update(over_draws)
 
     model.params_g_inf = model.get_parameter_dataframe()
     return data_c, data_u_c

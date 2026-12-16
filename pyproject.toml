@@ -41,8 +41,11 @@ dependencies = [
 ]
 
 [project.optional-dependencies]
+# engine="nuts"
+bayes = ["pyro-ppl>=1.9"]
 # Dev gets everything
 dev = [
+    "pyro-ppl>=1.9",
     "pytest>=7.0",
     "black",
     "jupyter",

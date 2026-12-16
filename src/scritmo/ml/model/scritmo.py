@@ -595,6 +595,8 @@ class Scritmo(nn.Module, UnsplicedMixin):
         true_phase=None,
         n_theta_post=24,
         posterior_cell_chunk=None,
+        engine="mle",
+        engine_options=None,
     ):
         """
         Fit the model to ``adata`` and infer a phase posterior for every cell.
@@ -609,6 +611,23 @@ class Scritmo(nn.Module, UnsplicedMixin):
         or a per-cell array. ``params_g`` is not modified. Every argument has the
         meaning documented in :func:`scritmo.ml.warmup_and_train`.
 
+        Args:
+            engine: "mle" (default) finds one best value per gene parameter. "svi" and
+                "nuts" sample their posterior (:mod:`scritmo.ml.bayes`); "nuts" is the
+                reference and needs Pyro. With these two:
+
+                - :attr:`draws_` holds the draws and :attr:`params_summary_` the mean, SD
+                  and interval per gene; :attr:`params_` is the mean;
+                - the cell phases are averaged over the draws, so their spread contains
+                  the uncertainty of the gene parameters (not the shared shift of all
+                  phases, see :mod:`scritmo.ml.bayes.draws`);
+                - :meth:`desynchrony` runs once per draw;
+                - ``k_beta``, ``n_epochs``, ``batch_size``, ``learning_rate`` and
+                  ``true_phase`` are not used.
+            engine_options: For "svi" and "nuts": ``priors`` (a
+                :class:`scritmo.ml.bayes.Priors`), ``seed``, ``n_draws``, and the options
+                of :func:`scritmo.ml.bayes.engines.svi` or ``nuts``.
+
         Returns:
             self
         """
@@ -621,6 +640,7 @@ class Scritmo(nn.Module, UnsplicedMixin):
             n_epochs=n_epochs, batch_size=batch_size, learning_rate=learning_rate,
             true_phase=true_phase, n_theta_post=n_theta_post,
             posterior_cell_chunk=posterior_cell_chunk,
+            engine=engine, engine_options=engine_options,
         )
         return self
 
@@ -664,6 +684,11 @@ class Scritmo(nn.Module, UnsplicedMixin):
             return self.__dict__["params_g_inf"]
         return self.get_parameter_dataframe()
 
+    @property
+    def params_summary_(self):
+        """Mean, SD and 95% interval per gene parameter (engines "svi" and "nuts")."""
+        return self._result("draws_").summary(self)
+
     def _result(self, name):
         if name not in self.__dict__:
             raise AttributeError(
@@ -701,6 +726,12 @@ class Scritmo(nn.Module, UnsplicedMixin):
         work.get_inferred_phases(
             data_c, counts=mp["counts"], n_theta=n_theta, cell_chunk=cell_chunk
         )
+        if "draws_" in self.__dict__:
+            from ..bayes import draws as bd
+
+            work.__dict__.update(bd.phase_statistics(*bd.cell_posteriors_over_draws(
+                work, self.draws_, data_c, mp["counts"], n_theta, cell_chunk=cell_chunk
+            )))
         return pd.DataFrame(
             {
                 "phase": work.post_mode_c,
@@ -760,6 +791,8 @@ class Scritmo(nn.Module, UnsplicedMixin):
                 is accepted as "subtraction", and "deconvolution" with
                 ``deconv_form="vector"`` as "grid", with a ``DeprecationWarning``.
             layer: Count layer.
+            n_draws, level: With engine "svi" or "nuts" only: draws to use (20) and width
+                of the interval (0.95) of :func:`scritmo.ml.bayes.draws.desynchrony_over_draws`.
             **kwargs: Any other argument of :func:`scritmo.ml.desync.estimate_phase_desynchrony`.
 
         Returns:
@@ -769,14 +802,21 @@ class Scritmo(nn.Module, UnsplicedMixin):
         method, _ = _resolve_sigma_tech_method(
             method, kwargs.get("deconv_form", "vector"), stacklevel=3
         )
+        common = dict(
+            ext_phase=ext_phase, context_col=context_key, sample_col=sample_key,
+            ext_time_col=ext_time_key, layer=layer, sigma_tech_method=method,
+        )
         # without a context_key the pipeline writes its own "context" column
         had = adata.obs["context"].copy() if "context" in adata.obs else None
         try:
-            return _estimate_phase_desynchrony(
-                self, adata, ext_phase=ext_phase, context_col=context_key,
-                sample_col=sample_key, ext_time_col=ext_time_key, layer=layer,
-                sigma_tech_method=method, **kwargs,
-            )
+            if "draws_" in self.__dict__:
+                from ..bayes.draws import desynchrony_over_draws
+
+                table, self.desync_draws_ = desynchrony_over_draws(
+                    self, adata, **common, **kwargs
+                )
+                return table
+            return _estimate_phase_desynchrony(self, adata, **common, **kwargs)
         finally:
             if context_key is None:
                 if had is not None:
@@ -935,6 +975,25 @@ class Scritmo(nn.Module, UnsplicedMixin):
         loss += loss_like + loss_beta * ll_xcg.shape[0]
 
         return loss
+
+    def cell_log_likelihood(self, y, indices=slice(None)):
+        """
+        Log likelihood of each cell given the gene parameters, its phase summed out.
+
+        ``y`` holds the counts of the cells ``indices``, [1 or Nx, cells, genes]. Used by
+        the Bayesian engines (:mod:`scritmo.ml.bayes`); no prior on the gene parameters.
+        """
+        E_xcg, disp, counts = self.model_formula(indices)
+        if self.noise_model == "nb":
+            ll_xcg = lik.nb_log_prob(y, E_xcg, disp, counts)
+        else:
+            dist = lik.count_distribution(self.noise_model, E_xcg, disp, counts)
+            ll_xcg = dist.log_prob(y)
+        ll_xc = (ll_xcg * self.weights_g).sum(2)
+        l_c, max_c = self.marginalize_theta(
+            ll_xc, self.cell_prior(indices), method=self.method
+        )
+        return torch.log(l_c) + max_c.squeeze(0)
 
     vectorized_simpson = staticmethod(lik.periodic_simpson)
 

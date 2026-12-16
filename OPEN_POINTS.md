@@ -51,3 +51,16 @@ and conditions of Fig. 1, and the Drosophila gene tables (no published file to c
 ### 7. Not cleaned yet
 `simulations/plot.py`, `simulations/simulation_plot.py`, and `desync/estimate.py`, where one long
 function handles all the estimators. The code in `ml/misc/svi/` does not run.
+
+## Bayesian engines (`engine="svi"`, `"nuts"`)
+
+- **NUTS needs longer runs on difficult gene sets.** With gene parameters drawn from the
+  priors (many genes almost flat), 11 of 16 fits with the default settings gave fewer than
+  100 effective draws and 6 gave R-hat above 1.05. The fit warns when this happens.
+- **SVI intervals are too narrow with few cells.** Same simulations, 300 cells, depth 3,000:
+  the 95% intervals contain the true amplitude 82% of the time and the true phase 87%
+  (NUTS: 93% and 97%). With 2,000 cells, depth 10,000: 90% and 86% (NUTS: 93% and 86%,
+  8 data sets only).
+- The sigma_bio interval holds the uncertainty of the gene parameters, not the sampling
+  noise of having few cells.
+- Not supported: unspliced data, known cell phases, `entropy_factor`.
