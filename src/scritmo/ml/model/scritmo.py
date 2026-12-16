@@ -252,6 +252,10 @@ class Scritmo(nn.Module, UnsplicedMixin):
 
         self.Nx, self.Nc, self.Ng = y.shape
         self.nh = mp["params_g"].num_harmonics()
+        if self.nh > 1:
+            raise NotImplementedError(
+                f"The model has one harmonic per gene, params_g has {self.nh}."
+            )
         self.dev = y.device
 
         # Per-cell context labels are optional: absent or None means one global
@@ -765,7 +769,8 @@ class Scritmo(nn.Module, UnsplicedMixin):
         method, _ = _resolve_sigma_tech_method(
             method, kwargs.get("deconv_form", "vector"), stacklevel=3
         )
-        added = context_key is None and "context" not in adata.obs
+        # without a context_key the pipeline writes its own "context" column
+        had = adata.obs["context"].copy() if "context" in adata.obs else None
         try:
             return _estimate_phase_desynchrony(
                 self, adata, ext_phase=ext_phase, context_col=context_key,
@@ -773,8 +778,11 @@ class Scritmo(nn.Module, UnsplicedMixin):
                 sigma_tech_method=method, **kwargs,
             )
         finally:
-            if added and "context" in adata.obs:
-                del adata.obs["context"]
+            if context_key is None:
+                if had is not None:
+                    adata.obs["context"] = had
+                elif "context" in adata.obs:
+                    del adata.obs["context"]
 
     # ------------------------------------------------------------------
     # likelihood (maths in likelihood.py)
@@ -889,8 +897,6 @@ class Scritmo(nn.Module, UnsplicedMixin):
             #  the unspliced loss is added to the spliced one
             ll_xcg = ll_xcg + ll_u_xcg  # Combine likelihoods
 
-        Nb = ll_xcg.shape[0]
-
         # cells priors
         loss = tt(0.0, device=self.dev)
 
@@ -923,8 +929,10 @@ class Scritmo(nn.Module, UnsplicedMixin):
                 loss = loss - self.entropy_factor * Nc * H
                 self.last_entropy = H.item()
 
+        # The prior is added once per minibatch and multiplied by the number of grid points,
+        # so it is stronger than k_beta says. Kept: the published fits depend on it.
         loss_beta = -self.beta_prior()
-        loss += loss_like + loss_beta * Nb
+        loss += loss_like + loss_beta * ll_xcg.shape[0]
 
         return loss
 
@@ -1005,7 +1013,29 @@ class Scritmo(nn.Module, UnsplicedMixin):
                 scales as (n_theta, Nc, Ng); for large cell types this exceeds
                 GPU memory, so chunking over cells keeps it tractable. Results
                 are identical to the unchunked path (default None).
+
         Returns:
+            Posterior density, [n_theta, Nc] (it integrates to 1 over the phase). With
+            ``return_all``: ``(posterior, likelihood, prior, log_mle_c)``.
+        """
+        posterior_xc, log_mle_c = self._phase_posteriors(
+            y, y_u, method, counts, n_theta, cell_chunk
+        )
+        if len(posterior_xc) != self.Nx:
+            posterior_xc = posterior_xc * (len(posterior_xc) / self.Nx)
+        if not return_all:
+            return posterior_xc
+        # with a flat phase prior the normalized likelihood is the posterior; prior_xc
+        # is kept for API compatibility
+        prior_xc = nmp(self.normalize_log_dist(self.cell_prior(), method=method))
+        return posterior_xc, posterior_xc, prior_xc, log_mle_c
+
+    def _phase_posteriors(self, y, y_u, method, counts, n_theta, cell_chunk):
+        """
+        :meth:`get_phase_posteriors` up to a constant when ``n_theta`` is not ``Nx``.
+
+        The published phases and their spread come from these float32 numbers; rescaling
+        them first changes the last digits.
         """
         if self.fixed_cell_mode:
             raise RuntimeError("Cannot compute phase posteriors in fixed-phase mode.")
@@ -1024,10 +1054,9 @@ class Scritmo(nn.Module, UnsplicedMixin):
                     "Counts must be provided when evaluating on new cells."
                 )
             else:
-                # adjust the Nc dependent parameters, first X. Without an explicit
-                # n_theta, keep the model's own grid size (y then carries Nx rows).
-                n_grid = n_theta if n_theta is not None else self.Nx
-                phi_x_tensor = self.phase_grid(n_grid, device=self.m_g.device)
+                # rebuild what depends on Nc, on the model's own grid (any other
+                # n_theta gets its design matrix in model_formula)
+                phi_x_tensor = self.phase_grid(self.Nx, device=self.m_g.device)
                 self.register_buffer("X", lik.grid_design(phi_x_tensor, self.nh, self.Nc))
                 # adjust dm
                 self.register_buffer("dm", self.design_matrix(np.ones(self.Nc)))
@@ -1044,17 +1073,10 @@ class Scritmo(nn.Module, UnsplicedMixin):
                 c1 = min(c0 + cell_chunk, Nc_total)
                 idx = slice(c0, c1)
 
-                # build the (n_theta, chunk, Ng) data slice for this chunk
-                if n_theta is not None:
-                    y_c = y[0, idx, :].unsqueeze(0).repeat(n_theta, 1, 1)
-                    y_u_c = (
-                        y_u[0, idx, :].unsqueeze(0).repeat(n_theta, 1, 1)
-                        if y_u is not None
-                        else None
-                    )
-                else:
-                    y_c = y[:, idx, :]
-                    y_u_c = y_u[:, idx, :] if y_u is not None else None
+                # with n_theta given, one row of y broadcasts over the new grid
+                rows = slice(None) if n_theta is None else slice(0, 1)
+                y_c = y[rows, idx, :]
+                y_u_c = y_u[rows, idx, :] if y_u is not None else None
                 counts_c = counts[idx] if counts is not None else None
 
                 dist = self.nb_dist(indices=idx, counts=counts_c, n_theta=n_theta)
@@ -1080,15 +1102,7 @@ class Scritmo(nn.Module, UnsplicedMixin):
         posterior_xc = np.concatenate(post_chunks, axis=1)
         log_mle_c = np.concatenate(lmle_chunks, axis=0)
 
-        if return_all:
-            # with a flat phase prior l_xc is identical to posterior_xc; prior_xc
-            # is kept for API compatibility (unused by get_inferred_phases).
-            l_xc = posterior_xc
-            prior_xc = nmp(self.normalize_log_dist(self.cell_prior(), method=method))
-            return (posterior_xc, l_xc, prior_xc, log_mle_c)
-
-        else:
-            return posterior_xc
+        return posterior_xc, log_mle_c
 
     def get_inferred_phases(
         self, y, y_u=None, method="sum", counts=None, n_theta=None, cell_chunk=None
@@ -1098,14 +1112,8 @@ class Scritmo(nn.Module, UnsplicedMixin):
         it also stores the posterior mean, std and var as attributes
         """
 
-        posterior_xc, l_xc, prior_xc, log_mle_c = self.get_phase_posteriors(
-            y,
-            y_u=y_u,
-            method=method,
-            return_all=True,
-            counts=counts,
-            n_theta=n_theta,
-            cell_chunk=cell_chunk,
+        posterior_xc, log_mle_c = self._phase_posteriors(
+            y, y_u, method, counts, n_theta, cell_chunk
         )
         phi_post = self.posterior_grid(posterior_xc.shape[0])
         post_mean_c, post_var_c, post_std_c = compute_posterior_statistics(

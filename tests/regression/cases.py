@@ -327,6 +327,8 @@ def twin_populations():
     """simulate_cell_populations: every way of choosing cells, phases and library sizes."""
     ad = full_genome_adata()
     model = oracle(sim_adata())  # same cells, clock genes only
+    # a model fitted with the sum over all genes as library size, as for real data
+    model.counts = torch.tensor(ad.layers["spliced"].sum(1)[:, None])
     kw = dict(device=CPU, n_sim_runs=2, ext_time_label="ZTmod", seed_sim=11, n_cells=None)
     run = model.simulate_cell_populations
     return dict(

@@ -8,7 +8,8 @@ from tqdm import tqdm
 from statsmodels.tools import add_constant
 from .beta import Beta
 from .pseudobulk import pseudobulk
-from .basics import w, rh, check_library_size_fallback
+from .basics import w, rh
+from .library_size import library_size
 
 from sklearn.feature_selection import mutual_info_classif, mutual_info_regression
 from sklearn.preprocessing import StandardScaler
@@ -547,7 +548,7 @@ def glm_gene_fit(
         pass
 
     if counts is None:
-        counts = check_library_size_fallback(data, layer=layer, context="glm_gene_fit")
+        counts = library_size(data, layer=layer, context="glm_gene_fit")
 
     X = create_harmonic_design_matrix(
         phases.squeeze(), n_harmonics=n_harmonics, add_slope=add_slope

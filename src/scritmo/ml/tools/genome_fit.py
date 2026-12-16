@@ -19,6 +19,7 @@ import anndata
 import time
 
 from scritmo import Beta
+from scritmo.library_size import library_size
 
 
 def fit_genome_wide(
@@ -83,7 +84,7 @@ def fit_genome_wide(
     layer : str, optional, default "spliced"
         Layer in adata to use for expression data. If None, uses adata.X.
     counts : np.ndarray, optional
-        Library size counts for each cell. If None, computed from adata.
+        Genome wide library size of each cell. If None, the one of the fit.
     n_theta : int, optional
         Number of theta grid points. If None, uses model.Nx from the model.
     device : str, optional
@@ -174,6 +175,9 @@ def fit_genome_wide(
         posteriors_c_T = _interpolate_posteriors_T(model, posteriors_c_T, n_theta)
         posteriors_c = posteriors_c_T.T  # Back to (Nc, N_theta)
 
+    # densities over the phase come in too: the fit needs weights that sum to 1
+    posteriors_c_T = posteriors_c_T / posteriors_c_T.sum(axis=0, keepdims=True)
+
     # Get expression data
     if layer is None:
         data = (
@@ -188,18 +192,9 @@ def fit_genome_wide(
         )
 
     # Get counts if not provided
-    if counts is None:
-        if layer is None:
-            counts = adata_new.X.sum(axis=1)
-        else:
-            counts = adata_new.layers[layer].sum(axis=1)
-        if hasattr(counts, "A1"):
-            counts = counts.A1
-        elif hasattr(counts, "squeeze"):
-            counts = counts.squeeze()
-
-    if counts.ndim == 1:
-        counts = counts[:, None]
+    counts = library_size(
+        adata_new, counts, layer=layer, fitted=model.counts, context="fit_genome_wide"
+    )[:, None]
 
     # Move data to device
     y_all = torch.tensor(data, dtype=torch.float32, device=device)  # (Nc, Ng)
@@ -373,48 +368,19 @@ def _initialize_gene_params_wls(
     # Log-transform counts (with pseudocount)
     log_y = torch.log(y_chunk / counts_norm.unsqueeze(1) + 1e-6)  # (Nc, Ng_chunk)
 
-    # Initialize parameters for each gene
-    m_g = torch.zeros(Ng_chunk, device=y_chunk.device)
-    amp = torch.zeros(Ng_chunk, device=y_chunk.device)
-    phase = torch.zeros(Ng_chunk, device=y_chunk.device)
+    # Weighted harmonic regression of every gene on the mean phase. Cells with a
+    # concentrated posterior (low entropy) weigh more.
+    X = torch.stack(
+        [torch.ones_like(phi_c_mean), torch.cos(phi_c_mean), torch.sin(phi_c_mean)], dim=1
+    )  # (Nc, 3)
+    entropy = -(posteriors_T * torch.log(posteriors_T + 1e-10)).sum(dim=0)  # (Nc,)
+    weights = 1.0 / (1.0 + entropy)
+    XtW = X.T * (weights / weights.sum())
+    beta = torch.linalg.pinv(XtW @ X) @ (XtW @ log_y)  # (3, Ng_chunk)
 
-    # For each gene, fit a simple harmonic regression using cell weights
-    for g in range(Ng_chunk):
-        y_g = log_y[:, g]  # (Nc,)
-
-        # Build design matrix for harmonic regression (first harmonic only for init)
-        X = torch.stack(
-            [
-                torch.ones(Nc, device=y_chunk.device),
-                torch.cos(phi_c_mean),
-                torch.sin(phi_c_mean),
-            ],
-            dim=1,
-        )  # (Nc, 3)
-
-        # Weighted least squares (weights based on posterior concentration)
-        # Higher weight for cells with more concentrated posteriors
-        # posteriors_T is (N_theta, Nc), entropy along N_theta axis
-        posterior_entropy = -(posteriors_T * torch.log(posteriors_T + 1e-10)).sum(
-            dim=0
-        )  # (Nc,)
-        weights = 1.0 / (1.0 + posterior_entropy)  # (Nc,)
-        weights = weights / weights.sum()
-        W = torch.diag(weights)
-
-        # Solve WLS: (X'WX)^(-1) X'Wy
-        XWX = X.T @ W @ X
-        XWy = X.T @ W @ y_g
-
-        try:
-            beta = torch.linalg.solve(XWX, XWy)
-        except:
-            # If singular, use pseudoinverse
-            beta = torch.linalg.lstsq(XWX, XWy).solution
-
-        m_g[g] = beta[0]
-        amp[g] = torch.sqrt(beta[1] ** 2 + beta[2] ** 2)
-        phase[g] = torch.atan2(beta[2], beta[1])
+    m_g = beta[0]
+    amp = torch.sqrt(beta[1] ** 2 + beta[2] ** 2)
+    phase = torch.atan2(beta[2], beta[1])
 
     # Clamp and transform parameters
     amp = torch.clamp(amp, min=1e-2, max=model.max_amp - 1e-2)

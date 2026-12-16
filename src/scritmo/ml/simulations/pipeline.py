@@ -110,7 +110,7 @@ def simulate_adata(
 
     adata.obs["context"] = str(context)
     lib = np.asarray(X.sum(1)).reshape(-1).astype(float)
-    adata.obs["counts"] = lib
+    adata.obs["counts"] = float(seq_depth)  # the genome wide library size
     adata.obs["circadian_counts"] = lib
     adata.uns["seq_depth"] = int(seq_depth)
     return adata
@@ -147,7 +147,7 @@ def infer_phases(
     device="cuda",
     align=True,
     counts=None,
-    constant_offset=False,
+    constant_offset=True,
 ):
     """Fit `adata` with the canonical `warmup_and_train` (production soft-prior regime) and
     return ONE result dict. `n_epochs` is the single training switch:
@@ -156,18 +156,11 @@ def infer_phases(
     `kill_amps` defaults to (n_epochs > 0): at n_epochs=0 the template amplitudes are kept
     (otherwise they'd be zeroed and never relearned).
 
-    Library-size offset (`counts`): for these subset-of-genome simulations the AnnData holds
-    ONLY the modelled (e.g. clock) genes, so their realized per-cell sum `X.sum(1)` is
-    *phase-dependent* (the oscillating genes drive the total) -- using it as the NB offset
-    divides the phase signal back out and floors the MAE at ~1.4 h regardless of depth. The
-    data were GENERATED with a constant offset = `seq_depth` for every cell (simulate_data),
-    matching reality where the library size is the genome-wide total (≈phase-independent).
-    Set `constant_offset=True` (or pass an explicit `counts` array) to feed a constant offset =
-    `adata.uns["seq_depth"]` to BOTH the intercept GLM and the model, reproducing the validated
-    `get_simulation_results` path. Use it for every simulation of a subset of the genome: with
-    the default `False` (realized library) the oracle MAE floors at ~2 h. For a sigma_bio
-    decomposition the technical twin needs the same offset, so also pass
-    `library_size_vec=np.full(n_obs, seq_depth)` to `estimate_desync`.
+    Library size (`counts`): the AnnData holds only the modelled genes, and the sum over them
+    changes with the phase, so it cannot be used. By default every cell gets the depth the data
+    were generated with, `adata.uns["seq_depth"]`; `counts` overrides it. The technical twin of
+    `estimate_desync` then uses the same values. `constant_offset=False` without `counts` is
+    refused for these data (see `scritmo.library_size`).
 
     Posterior mode/mean are gauge-aligned to truth (allow_flip) before returning, so the
     saved phases/AE are flip-correct even when the refit lands in the mirror gauge.

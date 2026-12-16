@@ -19,12 +19,11 @@ import pandas as pd
 import torch
 from scipy.stats import circmean
 
-import scritmo as sr
+from scritmo.library_size import library_size
 
 from ..model.training import train_ritmo
 from ..simulations.generate import draw_counts
 from ..simulations.utils import assign_replicates, get_ext_time
-from ..utils import nmp
 
 
 # ---------------------------------------------------------------- shared by both
@@ -189,7 +188,7 @@ def simulate_cell_populations(
         context_col: ``adata.obs`` column with the outer group (cell type, condition).
             None puts every cell in the first context of the model.
         n_cells: Cells per twin. None: as many as in the sample.
-        layer_to_use: Layer that library sizes are summed from, see below.
+        layer_to_use: Layer with the counts.
         ext_time_label: ``adata.obs`` column with the external time.
         sample_label: ``adata.obs`` column with the sample.
         kappa: Von Mises concentration of the true phases; infinite (default) gives every
@@ -201,9 +200,8 @@ def simulate_cell_populations(
             and make twins of each part.
         seed_sim: Random seed.
         library_size_vec: Genome wide library size per cell. If given, twins RESAMPLE it
-            within the sample. If None, the sum of ``layer_to_use`` is used (only right if
-            ``adata`` holds the whole genome), cell by cell unless ``n_cells`` differs
-            from the sample.
+            within the sample. If None, the one the model was fitted with is used, cell by
+            cell unless ``n_cells`` differs from the sample (:mod:`scritmo.library_size`).
         use_circular_mean: Place the twin at the mean inferred phase of the sample instead
             of its external time.
         posterior_cell_chunk: Infer this many cells at a time, to save memory.
@@ -217,12 +215,10 @@ def simulate_cell_populations(
     obs["ext_time_rad"] = get_ext_time(adata.obs[ext_time_label], period=period)
     if use_circular_mean:
         obs["inferred_phase"] = cmodel.post_mode_c
-    if library_size_vec is None:
-        obs["library_size"] = sr.check_library_size_fallback(
-            adata, layer=layer_to_use, context="simulate_cell_populations"
-        )
-    else:
-        obs["library_size"] = library_size_vec
+    obs["library_size"] = library_size(
+        adata, library_size_vec, layer=layer_to_use, genes=cmodel.genes,
+        fitted=cmodel.counts, context="simulate_cell_populations",
+    )
 
     sample_cols = [sample_label]
     if n_replicates is not None:
@@ -289,10 +285,7 @@ def simulate_technical_grid(
 
     Args:
         library_size_vec: Genome wide library size per cell. If None, the one the model
-            was fitted with (``cmodel.counts``) is used when it matches ``adata``, else
-            the sum of ``layer_to_use``. It must never be the sum over a few modelled
-            genes: the twins would have almost no counts, and the noise would come out
-            too small.
+            was fitted with is used (:mod:`scritmo.library_size`).
         period: Ignored.
 
     The other arguments are those of :func:`simulate_cell_populations`.
@@ -303,15 +296,10 @@ def simulate_technical_grid(
         ``run_id``.
     """
     obs, context_col, params = _obs_and_params(cmodel, adata, context_col)
-    fitted = nmp(cmodel.counts).reshape(-1).astype(float)
-    if library_size_vec is not None:
-        obs["library_size"] = library_size_vec
-    elif len(fitted) == adata.n_obs:
-        obs["library_size"] = fitted
-    else:
-        obs["library_size"] = sr.check_library_size_fallback(
-            adata, layer=layer_to_use, context="simulate_technical_grid"
-        )
+    obs["library_size"] = library_size(
+        adata, library_size_vec, layer=layer_to_use, genes=cmodel.genes,
+        fitted=cmodel.counts, context="simulate_technical_grid",
+    ).astype(float)
 
     n = n_cells_per_gridpoint
 
