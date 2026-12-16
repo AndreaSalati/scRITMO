@@ -35,11 +35,12 @@ import scritmo as sr
 from scritmo import rh  # 24 / (2*pi): radians -> hours
 from scritmo.ml import warmup_and_train
 
-from .simulations import simulate_data
+from .generate import draw_counts, draw_phases
+from .utils import bin_true_phase
 
 
 def _pop_means_hours(n_pop):
-    """Population mean phases (hours) on the linspace grid simulate_data uses."""
+    """Population mean phases (hours), as placed by generate.draw_phases."""
     return np.linspace(0, 2 * np.pi, n_pop + 1)[:-1] * rh
 
 
@@ -71,9 +72,10 @@ def simulate_adata(
       obs['counts'] / obs['circadian_counts'] = library size per cell
     `uns['seq_depth']` records the depth so `infer_phases` can propagate it.
 
-    population_kappa/n_pop semantics are simulate_data's: None+None -> single linspace of
+    population_kappa/n_pop semantics are those of generate.draw_phases: None+None -> single linspace of
     phases over the circle (the attractor sim); kappa+n_pop -> VonMises populations (the
-    response-curve sim); kappa=None+n_pop -> delta-populations.
+    response-curve sim); kappa=None+n_pop -> delta-populations. `n_theta` and `device` are
+    ignored (no model is built here).
     """
     import scanpy as sc
 
@@ -85,23 +87,12 @@ def simulate_adata(
     if gene_names is None:
         gene_names = list(par.index)
 
-    _mp, data_c, phi_sim_out, population = simulate_data(
-        n_cells=n_cells,
-        seq_depth=seq_depth,
-        genes_parameters=genes_parameters,
-        device=device,
-        n_theta=n_theta,
-        dispersion=dispersion,
-        population_kappa=population_kappa,
-        n_pop=n_pop,
-        phi_sim=phi_sim,
-    )
-
-    X = data_c[0].cpu().numpy()
-    phi_np = (
-        phi_sim_out.cpu().numpy() if hasattr(phi_sim_out, "cpu")
-        else np.asarray(phi_sim_out, dtype=float)
-    )
+    if phi_sim is None:
+        phases, population = draw_phases(n_cells, n_pop, population_kappa)
+    else:
+        phases, population = torch.as_tensor(phi_sim, dtype=torch.float32), None
+    X = draw_counts(par, phases, seq_depth, dispersion).numpy()
+    phi_np = phases.numpy()
 
     adata = sc.AnnData(X)
     adata.var_names = list(gene_names)
@@ -173,13 +164,10 @@ def infer_phases(
     matching reality where the library size is the genome-wide total (≈phase-independent).
     Set `constant_offset=True` (or pass an explicit `counts` array) to feed a constant offset =
     `adata.uns["seq_depth"]` to BOTH the intercept GLM and the model, reproducing the validated
-    `get_simulation_results` path -- REQUIRED for pure phase-recovery sims (MAE / posterior /
-    attractor; e.g. sim_gene_param_error, sim_attractor_depth_v2), else the oracle MAE floors at
-    ~2 h and goes bimodal. Default is `False` (realized library) to preserve behaviour for the
-    sigma_bio decomposition sims (sim_populations_v2_parallel, sigma_tech_rao): there the data and
-    the technical twin (simulate_cell_populations, which uses the realized library) must stay on
-    the SAME offset basis, and flipping only the data side to a constant offset desynchronises the
-    two -- reconcile the twin offset before enabling constant_offset for those.
+    `get_simulation_results` path. Use it for every simulation of a subset of the genome: with
+    the default `False` (realized library) the oracle MAE floors at ~2 h. For a sigma_bio
+    decomposition the technical twin needs the same offset, so also pass
+    `library_size_vec=np.full(n_obs, seq_depth)` to `estimate_desync`.
 
     Posterior mode/mean are gauge-aligned to truth (allow_flip) before returning, so the
     saved phases/AE are flip-correct even when the refit lands in the mirror gauge.
@@ -273,10 +261,7 @@ def cells_to_df(res_or_list):
         }))
     df = pd.concat(frames, ignore_index=True)
     df["seq_depth"] = df["seq_depth"].astype("category")
-    df["true_phase_binned"] = (
-        pd.cut(df["true_phase"], bins=np.linspace(0, 2.01 * np.pi, 24 + 1),
-               include_lowest=True).apply(lambda x: x.mid * rh)
-    )
+    df["true_phase_binned"] = bin_true_phase(df["true_phase"])
     return df
 
 

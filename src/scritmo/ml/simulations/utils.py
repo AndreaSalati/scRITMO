@@ -1,265 +1,176 @@
-from scipy.special import i0, i1
-from scipy.stats import vonmises, circstd, circmean
-import pandas as pd
-import numpy as np
+"""
+Helpers around simulations: reading time labels, splitting cells into replicates, and
+the result tables of the old drivers in :mod:`.simulations`.
+"""
+
 import warnings
-from ..utils import df2dict, nmp
+
+import numpy as np
+import pandas as pd
 import torch
+from scipy.stats import circmean, circstd
+
 import scritmo as sr
-from ...circular.von_mises import circular_std, kappa2circular_std, circular_std2kappa
+from scritmo import rh, w
 
-rh = sr.rh
+from ...circular.von_mises import (  # noqa: F401  (old scripts take these from here)
+    circular_std,
+    circular_std2kappa,
+    kappa2circular_std,
+)
+from ..utils import df2dict
 
 
-def get_df_clock(ab, m_g):
-    df = pd.DataFrame(ab.T, columns=["a_g", "b_g"])
-    df["m_g"] = m_g
-    return df
+# ---------------------------------------------------------------- cell annotation
 
 
 def get_ext_time(ext_time_unformatted, period=24, convert_rad=True):
-
+    """
+    Times of a Series as numbers within one period, in radians or (``convert_rad=False``)
+    in hours. Labels such as "ZT6" are reduced to their first number, with a warning.
+    """
     try:
-        ext_time = ext_time_unformatted.astype(float)
+        time = ext_time_unformatted.astype(float)
     except ValueError:
-        warnings.warn(
-            "ZT was automatically transformed in float by removing all non digit character"
-        )
-        ext_time = (
+        warnings.warn("Time labels are not numbers: using the first number in each label.")
+        time = (
             ext_time_unformatted.astype(str)
-            .str.extract(r"(\d+(?:\.\d+)?)")
+            .str.extract(r"(\d+(?:\.\d+)?)", expand=False)
             .astype(float)
         )
-        if ext_time.isna().any().values[0]:
-            raise ValueError(
-                f"Could not extract a numeric time from some values in the ext time."
-            )
-    if convert_rad:
-        ext_time = (ext_time % period / period * (2 * np.pi)).values.squeeze()
-    else:
-        ext_time = (ext_time % period).values.squeeze()
-    return ext_time
-
-
-def results_to_df(results, trained=False):
-    df = {
-        "cad": [],
-        "seq_depth": [],
-        "circadian_counts": [],
-        "true_phase": [],
-        "posterior_std": [],
-        "mean_posterior_phase": [],
-        "mode_posterior_phase": [],
-        "population": [],
-    }
-    if not trained:
-        key = "res_not_trained"
-    else:
-        key = "res_trained"
-
-    for res in results:
-        cad = res[key]["cad"]
-        n_cells = len(cad)
-        df["cad"].extend(cad)
-        df["seq_depth"].extend([res["seq_depth"]] * n_cells)
-        df["circadian_counts"].extend(res["circadian_counts"])
-        df["true_phase"].extend(res["phi_sim"])
-        df["population"].extend(
-            res["population"] if res["population"] is not None else [np.nan] * n_cells
-        )
-        df["posterior_std"].extend(res[key]["post_std_c"])
-        df["mean_posterior_phase"].extend(res[key]["post_mean_c"] * rh)
-        df["mode_posterior_phase"].extend(res[key]["post_mode_c"] * rh)
-
-    df = pd.DataFrame(df)
-    df["seq_depth"] = df["seq_depth"].astype("category")
-    df["true_phase_binned"] = pd.cut(
-        df["true_phase"],
-        bins=np.linspace(0, 2.01 * np.pi, 24 + 1),
-        include_lowest=True,
-    ).apply(lambda x: x.mid * rh)
-    return df
-
-
-def assemble_mp_simulation(data, counts, labels, params_g_init, use_data_mean=True):
-    """
-    Assemble the model parameters for the simulation.
-    The input is data nd not adata
-    """
-    use_data_mean = True
-    mp = df2dict(params_g_init)
-
-    for key in mp.keys():
-        mp[key] = torch.tensor(mp[key]).float()
-    mp["params_g"] = params_g_init
-
-    if use_data_mean:
-        f_cg = data / counts[:, None]
-        log_f_cg = np.log(f_cg + 1e-6)
-        means_g = log_f_cg.mean(0)
-        params_g_init["m_g"] = means_g
-
-    mp["counts"] = torch.tensor(counts[:, None])
-    mp["context"] = np.array(labels)
-    return mp
-
-
-def get_df_var_inference(df_plot):
-    """
-    Computes the standard deviation of posterior phase estimates for each population and sequencing depth,
-    and returns the results as a pandas DataFrame.
-    Parameters
-    ----------
-    df_plot : pandas.DataFrame
-        Input DataFrame containing at least the following columns:
-        - 'population': Identifies the population group (as integers or strings).
-        - 'seq_depth': Sequencing depth values.
-        - 'mean_posterior_phase': Posterior phase estimates (float).
-    Returns
-    -------
-    pandas.DataFrame
-        DataFrame with columns:
-        - 'population_mean': The mean phase value for each population.
-        - 'cStd': The computed standard deviation of the posterior phase distribution for each population and sequencing depth.
-        - 'seq_depth': The sequencing depth corresponding to each entry.
-    Notes
-    -----
-    - The function assumes that the number of unique populations determines the phase means, which are spaced evenly between 0 and 24.
-    - Uses a histogram with 24 bins over the range [0, 24] to estimate the posterior phase distribution.
-    - Relies on an external function `sr.compute_posterior_statistics` to compute statistics from the histogram.
-    """
-
-    n_pop = len(df_plot["population"].astype(int).unique())
-    phases_means = np.linspace(0, 24, n_pop + 1)
-    df_var_inference = {"population_mean": [], "cStd": [], "seq_depth": []}
-    for seq_depth in df_plot["seq_depth"].unique():
-        std_phases = []
-        population_mean = []
-        for g in range(n_pop):
-            g = str(g)
-            df_tmp = df_plot[
-                (df_plot["population"] == g) & (df_plot["seq_depth"] == seq_depth)
-            ]
-            pdf, _ = np.histogram(
-                df_tmp["mean_posterior_phase"].values,
-                bins=24,
-                range=(0, 24),
-                density=True,
-            )
-            _, _, std = sr.compute_posterior_statistics(pdf)
-            std_phases.append(float(std))
-            population_mean.append(phases_means[int(g)])
-        df_var_inference["population_mean"].extend(population_mean)
-        df_var_inference["cStd"].extend(std_phases)
-        df_var_inference["seq_depth"].extend([str(seq_depth)] * len(population_mean))
-    return pd.DataFrame(df_var_inference)
-
-
-def get_df_var_inference2(df_plot, post_estimator="mean_posterior_phase"):
-    """
-    Computes the standard deviation of posterior phase estimates for each population and sequencing depth,
-    and returns the results as a pandas DataFrame.
-    Parameters
-    ----------
-    df_plot : pandas.DataFrame
-        Input DataFrame containing at least the following columns:
-        - 'population': Identifies the population group (as integers or strings).
-        - 'seq_depth': Sequencing depth values.
-        - 'mean_posterior_phase': Posterior phase estimates (float).
-
-    post_estimator : str, optional
-        Either 'mean_posterior_phase' or 'mode_posterior_phase' to specify which
-        posterior phase estimate to use for the calculations. Default is 'mean_posterior_phase'.
-    Returns
-    -------
-    pandas.DataFrame
-        DataFrame with columns:
-        - 'population_mean': The mean phase value for each population.
-        - 'cStd': The computed standard deviation of the posterior phase distribution for each population and sequencing depth.
-        - 'seq_depth': The sequencing depth corresponding to each entry.
-    Notes
-    -----
-    - The function assumes that the number of unique populations determines the phase means, which are spaced evenly between 0 and 24.
-    - Uses a histogram with 24 bins over the range [0, 24] to estimate the posterior phase distribution.
-    - Relies on an external function `sr.compute_posterior_statistics` to compute statistics from the histogram.
-    """
-
-    n_pop = len(df_plot["population"].astype(int).unique())
-    df_var_inference = {
-        "inf_population_mean": [],
-        "inf_population_std": [],
-        "sim_population_mean": [],
-        "sim_population_std": [],
-        "seq_depth": [],
-        "population": [],
-    }
-    for seq_depth in df_plot["seq_depth"].unique():
-        std_phases = []
-        population_mean = []
-        population = []
-        sim_means = []
-        sim_cstds = []
-        for g in range(n_pop):
-            g = str(g)
-            df_tmp = df_plot[
-                (df_plot["population"] == g) & (df_plot["seq_depth"] == seq_depth)
-            ]
-            phis = df_tmp[post_estimator].values * sr.w
-            true_phis = df_tmp["true_phase"].values
-            cstd = circstd(phis)
-            cmean = circmean(phis)
-            sim_mean = circmean(true_phis)
-            sim_cstd = circstd(true_phis)
-            sim_means.append(sim_mean)
-            sim_cstds.append(sim_cstd)
-            population.append(g)
-            std_phases.append(float(cstd))
-            population_mean.append(cmean)
-        df_var_inference["inf_population_mean"].extend(population_mean)
-        df_var_inference["inf_population_std"].extend(std_phases)
-        df_var_inference["sim_population_mean"].extend(sim_means)
-        df_var_inference["sim_population_std"].extend(sim_cstds)
-        df_var_inference["seq_depth"].extend([str(seq_depth)] * len(population_mean))
-        df_var_inference["population"].extend(population)
-    return pd.DataFrame(df_var_inference)
+        if time.isna().any():
+            raise ValueError("Could not extract a number from some of the time labels.")
+    time = (time % period).values
+    return time / period * (2 * np.pi) if convert_rad else time
 
 
 def assign_replicates(
     obs: pd.DataFrame, group_by_cols: list, n_replicates: int, seed: int = 42
 ) -> pd.Series:
     """
-    Assigns cells to reproducible replicate groups.
+    Split each group of cells at random into ``n_replicates`` parts of (nearly) equal size.
 
-    Args:
-        obs: The DataFrame (e.g., adata.obs) containing cell metadata.
-        group_by_cols: List of columns to group by (e.g., ['celltype', 'sample_name']).
-        n_replicates: The number of subsets to create.
-        seed: The random seed for reproducible shuffling.
-
-    Returns:
-        A pandas Series with the replicate number (0 to n_replicates-1) for each cell.
+    Returns the part (0 to ``n_replicates`` - 1) of each cell. Reproducible: it uses its
+    own generator, seeded with ``seed``.
     """
-    # Create a new Series to store the replicate assignments
-    replicate_assignments = pd.Series(index=obs.index, dtype=int)
-
-    # Use a fixed seed for reproducibility
     rng = np.random.RandomState(seed)
+    replicate = pd.Series(index=obs.index, dtype=int)
+    for _, group in obs.groupby(group_by_cols):
+        shuffled = rng.permutation(group.index)
+        replicate.loc[shuffled] = np.arange(len(shuffled)) % n_replicates
+    return replicate
 
-    # Group by the specified columns
-    for _, group_df in obs.groupby(group_by_cols):
-        # Get the indices of the cells in this group
-        group_indices = group_df.index
 
-        # Shuffle the indices reproducibly
-        shuffled_indices = rng.permutation(group_indices)
+# ---------------------------------------------------------------- old drivers
 
-        # Create an array of replicate numbers (e.g., [0, 1, 2, 0, 1, 2, ...])
-        rep_numbers = np.tile(
-            np.arange(n_replicates), len(shuffled_indices) // n_replicates + 1
+
+def assemble_mp_simulation(data, counts, labels, params_g_init, use_data_mean=True):
+    """
+    The ``mp`` dict of ``Scritmo(mp, y)`` for simulated counts.
+
+    ``use_data_mean`` adds the mean log expression of each gene to ``params_g_init`` (in
+    place) as column ``m_g``. The model does not use it.
+    """
+    mp = {k: torch.tensor(v).float() for k, v in df2dict(params_g_init).items()}
+    if use_data_mean:
+        params_g_init["m_g"] = np.log(data / counts[:, None] + 1e-6).mean(0)
+    mp["params_g"] = params_g_init
+    mp["counts"] = torch.tensor(counts[:, None])
+    mp["context"] = np.array(labels)
+    return mp
+
+
+def results_to_df(results, trained=None):
+    """
+    One row per cell from a list of :func:`.simulations.get_simulation_results`.
+
+    ``trained`` picks the phases inferred before (False) or after (True) training. If it
+    is left out, those BEFORE training are returned, as always, with a warning when there
+    are trained ones. Posterior columns are in hours, ``true_phase`` in radians.
+    """
+    if trained is None and any(res["res_trained"] is not None for res in results):
+        warnings.warn(
+            "results_to_df returns the phases inferred BEFORE training; pass trained=True "
+            "for those after training, or trained=False to silence this.",
+            stacklevel=2,
         )
-        rep_numbers = rep_numbers[: len(shuffled_indices)]
+    key = "res_trained" if trained else "res_not_trained"
+    df = pd.concat(
+        [
+            pd.DataFrame(
+                {
+                    "cad": res[key]["cad"],
+                    "seq_depth": res["seq_depth"],
+                    "circadian_counts": res["circadian_counts"],
+                    "true_phase": res["phi_sim"],
+                    "posterior_std": res[key]["post_std_c"],
+                    "mean_posterior_phase": res[key]["post_mean_c"] * rh,
+                    "mode_posterior_phase": res[key]["post_mode_c"] * rh,
+                    "population": np.nan if res["population"] is None else res["population"],
+                }
+            )
+            for res in results
+        ],
+        ignore_index=True,
+    )
+    df["seq_depth"] = df["seq_depth"].astype("category")
+    df["true_phase_binned"] = bin_true_phase(df["true_phase"])
+    return df
 
-        # Assign the replicate numbers to the shuffled indices
-        replicate_assignments.loc[shuffled_indices] = rep_numbers
 
-    return replicate_assignments
+def bin_true_phase(true_phase):
+    """Centre (hours) of the one of 24 phase bins that each phase (radians) falls in."""
+    bins = np.linspace(0, 2.01 * np.pi, 24 + 1)
+    return pd.cut(true_phase, bins=bins, include_lowest=True).apply(lambda x: x.mid * rh)
+
+
+def _by_depth_and_population(df_plot):
+    """(depth, number of populations, population index, cells) of a results_to_df table."""
+    n_pop = df_plot["population"].nunique()
+    for depth in df_plot["seq_depth"].unique():
+        for i in range(n_pop):
+            own = (df_plot["population"] == str(i)) & (df_plot["seq_depth"] == depth)
+            yield depth, n_pop, i, df_plot[own]
+
+
+def get_df_var_inference(df_plot):
+    """
+    Spread of the inferred phases (posterior means) per depth and population, from their
+    24 bin histogram. ``population_mean`` is the true one, in hours.
+    See :func:`get_df_var_inference2` for the version without binning.
+    """
+    rows = []
+    for depth, n_pop, i, cells in _by_depth_and_population(df_plot):
+        pdf, _ = np.histogram(
+            cells["mean_posterior_phase"].values, bins=24, range=(0, 24), density=True
+        )
+        rows.append(
+            {
+                "population_mean": np.linspace(0, 24, n_pop + 1)[i],
+                "cStd": float(sr.compute_posterior_statistics(pdf)[2]),
+                "seq_depth": str(depth),
+            }
+        )
+    return pd.DataFrame(rows)
+
+
+def get_df_var_inference2(df_plot, post_estimator="mean_posterior_phase"):
+    """
+    Circular mean and SD (radians) of the inferred (``inf_*``) and true (``sim_*``) phases,
+    per depth and population. ``post_estimator`` is the column with the inferred phase.
+    """
+    rows = []
+    for depth, _, i, cells in _by_depth_and_population(df_plot):
+        inferred = cells[post_estimator].values * w
+        true = cells["true_phase"].values
+        rows.append(
+            {
+                "inf_population_mean": circmean(inferred),
+                "inf_population_std": float(circstd(inferred)),
+                "sim_population_mean": circmean(true),
+                "sim_population_std": circstd(true),
+                "seq_depth": str(depth),
+                "population": str(i),
+            }
+        )
+    return pd.DataFrame(rows)
