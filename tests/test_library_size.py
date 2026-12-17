@@ -97,3 +97,18 @@ def test_genes_missing_from_the_data_are_still_dropped(ad):
     assert list(m.genes) == list(ad.var_names[1:])
     np.testing.assert_array_equal(m.weights_g.numpy(), np.arange(2.0, 11.0))
     np.testing.assert_allclose(m.acrophase.numpy(), np.arange(1, 10) / 10)
+
+
+def test_gaussian_fit_needs_no_library_size():
+    """A measured intensity, such as a fluorescence, is not a count."""
+    import anndata
+    import scritmo as sr
+
+    phase = np.linspace(0, 2 * np.pi, 200, endpoint=False)
+    ad = anndata.AnnData((10 + np.cos(phase - 1)).reshape(-1, 1))
+    ad.var_names = ["venus"]
+    fit = sr.glm_gene_fit(ad, phases=phase, genes=["venus"], layer=None, n_jobs=1,
+                          noise_model="gaussian")
+    assert fit.loc["venus", "phase"] == pytest.approx(1, abs=1e-3)
+    with pytest.raises(ValueError, match="library size"):
+        sr.glm_gene_fit(ad, phases=phase, genes=["venus"], layer=None, n_jobs=1)

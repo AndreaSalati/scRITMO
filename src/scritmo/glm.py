@@ -9,7 +9,7 @@ from statsmodels.tools import add_constant
 from .beta import Beta
 from .pseudobulk import pseudobulk
 from .basics import w, rh
-from .library_size import library_size
+from .library_size import layer_sum, library_size
 
 from sklearn.feature_selection import mutual_info_classif, mutual_info_regression
 from sklearn.preprocessing import StandardScaler
@@ -547,7 +547,9 @@ def glm_gene_fit(
     except AttributeError:
         pass
 
-    if counts is None:
+    if counts is None and noise_model == "gaussian":
+        counts = layer_sum(data, layer)  # not used: a gaussian fit has no library size
+    elif counts is None:
         counts = library_size(data, layer=layer, context="glm_gene_fit")
 
     X = create_harmonic_design_matrix(
