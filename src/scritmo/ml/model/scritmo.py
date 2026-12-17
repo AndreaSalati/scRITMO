@@ -133,6 +133,11 @@ class Scritmo(nn.Module, UnsplicedMixin):
     live: there it is just the ``adata.obs`` column used to group samples.
     """
 
+    # True: the prior on the gene phases acts as in the published fits, n_theta times too
+    # strong and once per minibatch. Only to reproduce them; set it on the class before the
+    # fit: ``Scritmo.legacy_phase_prior = True``. A model keeps the value it was made with.
+    legacy_phase_prior = False
+
     def __init__(
         self,
         mp=None,
@@ -221,6 +226,7 @@ class Scritmo(nn.Module, UnsplicedMixin):
                 Estimator form only, see above.
         """
         super().__init__()
+        self.legacy_phase_prior = type(self).legacy_phase_prior
         self.config = dict(
             context_mode=context_mode,
             fix_phase=fix_phase,
@@ -407,6 +413,8 @@ class Scritmo(nn.Module, UnsplicedMixin):
         super().__setstate__(state)
         if "_built" not in self.__dict__:
             self._built = True
+        # fitted before the prior was corrected: train on as it was fitted
+        self.__dict__.setdefault("legacy_phase_prior", True)
         if "config" not in self.__dict__:
             cfg = dict(_DEFAULTS)
             for k in _LEGACY_ARGS:
@@ -654,6 +662,7 @@ class Scritmo(nn.Module, UnsplicedMixin):
             config = self.config
             self.__dict__.clear()
             nn.Module.__init__(self)
+            self.legacy_phase_prior = type(self).legacy_phase_prior
             self.config = config
             self._built = False
         kw["counts"] = _obs_or_array(adata, kw.get("counts"), "counts")
@@ -917,11 +926,13 @@ class Scritmo(nn.Module, UnsplicedMixin):
             prior_g = log_von_mises(self.acrophase, self.prior_g, self.k_beta)
             return prior_g.sum()
 
-    def forward(self, y, indices=slice(None), y_u=None, **kwargs):
+    def forward(self, y, indices=slice(None), y_u=None, prior_weight=1.0, **kwargs):
         """
-        Forward pass with category-specific intercepts.
-        the data y is already been batched. But the indices are still
-        needed for the celltypes.
+        Minus the log posterior of the gene parameters, up to a constant.
+
+        ``y`` holds the counts of the cells ``indices``. ``prior_weight`` is the share of
+        all cells that they are: summed over the minibatches of an epoch, the prior on the
+        gene phases then counts once, like each cell.
         """
 
         dist = self.nb_dist(indices=indices)
@@ -969,10 +980,9 @@ class Scritmo(nn.Module, UnsplicedMixin):
                 loss = loss - self.entropy_factor * Nc * H
                 self.last_entropy = H.item()
 
-        # The prior is added once per minibatch and multiplied by the number of grid points,
-        # so it is stronger than k_beta says. Kept: the published fits depend on it.
-        loss_beta = -self.beta_prior()
-        loss += loss_like + loss_beta * ll_xcg.shape[0]
+        if self.legacy_phase_prior:
+            prior_weight = ll_xcg.shape[0]
+        loss += loss_like - self.beta_prior() * prior_weight
 
         return loss
 

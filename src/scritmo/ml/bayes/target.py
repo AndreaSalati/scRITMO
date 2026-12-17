@@ -18,9 +18,8 @@ class Priors:
     Weak priors, independent between genes. The centres are set in
     :class:`LogPosterior`.
 
-    ``k_phase`` is the real concentration of the Von Mises prior. It is not the ``k_beta`` of
-    the maximum likelihood fit, which acts far more strongly than its value says
-    (``OPEN_POINTS.md``).
+    ``k_phase`` is the concentration of the Von Mises prior, the same as ``k_beta`` of the
+    maximum likelihood fit.
     """
 
     mesor_sd: float = 1.0  # normal around the starting mesor, natural log units

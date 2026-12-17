@@ -22,6 +22,9 @@ import torch
 HERE = os.path.dirname(os.path.abspath(__file__))
 sys.path.insert(0, HERE)
 from cases import CASES, run_case  # noqa: E402
+from scritmo.ml import Scritmo  # noqa: E402
+
+Scritmo.legacy_phase_prior = True  # as in the published fits
 
 if __name__ == "__main__":
     ap = argparse.ArgumentParser(description=__doc__,

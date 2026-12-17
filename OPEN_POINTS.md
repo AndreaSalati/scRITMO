@@ -5,15 +5,15 @@ Known issues that were left alone during the cleanup of December 2026 (branch
 
 ## Would change results
 
-### 1. The phase prior is stronger than `k_beta` says
-- **Where:** `Scritmo.forward` in `src/scritmo/ml/model/scritmo.py`.
-- **What:** the log prior on the gene phases is multiplied by the number of grid points
-  (`n_theta`) and added once per minibatch, while the likelihood is counted once per cell.
-- **Effect:** the effective concentration is about 290 to 6,900 instead of 2 in the paper
-  fits, so gene phases stay much closer to the template than stated.
+### 1. The phase prior of the published fits was stronger than `k_beta` says (code fixed)
+- **What it was:** in `Scritmo.forward` the log prior on the gene phases was multiplied by the
+  number of grid points (`n_theta`) and added once per minibatch, while each cell counts once.
+  The effective concentration was about 290 to 6,900 instead of 2 in the paper fits.
+- **Now:** the prior counts once over all cells, for any `n_theta` and batch size.
+- **To reproduce the paper:** `Scritmo.legacy_phase_prior = True` before the fit. The scripts of
+  `context_repo/experiments` need this line. Models saved before the fix keep the old strength.
 - **To decide:** the manuscript gives κ = 2 (`2_results.tex`, `3_method.tex`) and κ = 5 for
   smFISH (`3_method.tex`). Either the text describes the real strength, or the fits are redone.
-  The SVI and NUTS engines must scale the prior correctly from the start.
 
 ### 2. Benjamini-Hochberg correction without the monotone step
 - **Where:** `benjamini_hochberg_correction` in `src/scritmo/glm.py`.

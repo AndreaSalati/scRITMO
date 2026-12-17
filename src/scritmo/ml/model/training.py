@@ -99,6 +99,7 @@ def train_ritmo(
                 data[:, cells],
                 y_u=data_u_row[:, cells] if use_u else None,
                 indices=cells,
+                prior_weight=len(cells) / Nc,
             )
 
             # Backward pass and optimize
@@ -504,7 +505,10 @@ def warmup_and_train(
     k_beta : float or None, default 0.2
         Concentration of the soft Von-Mises prior pulling each acrophase toward
         ``params_g["phase"]``. None disables the prior entirely (see the regime
-        table above). The paper runs use 2.0.
+        table above). It counts once over all cells, so its pull fades as cells are
+        added. The paper runs state 2.0, but a bug made the prior hundreds of times
+        stronger (``n_theta`` times the number of minibatches); set
+        ``Scritmo.legacy_phase_prior = True`` before the fit to reproduce them.
     phi_init : pd.Series or array-like, optional
         Cold-start values for the acrophases, decoupled from the prior center: the
         prior stays on ``params_g["phase"]`` while training starts here instead.
