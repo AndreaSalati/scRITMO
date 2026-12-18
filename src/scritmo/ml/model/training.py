@@ -8,17 +8,10 @@ import numpy as np
 from tqdm import tqdm
 from torch.utils.data import TensorDataset, DataLoader
 import scritmo as sr
-from scritmo import (
-    compute_posterior_statistics,
-    compute_posterior_mean,
-    circular_deviation,
-    rh,
-    w,
-    optimal_shift,
-    compute_posterior_mode,
-)
+from scritmo import compute_posterior_mean, optimal_shift, rh
+from scritmo.library_size import library_size
 
-from ..utils import nmp, assemble_mp, resolve_device
+from ..utils import assemble_mp, nmp, resolve_device
 from functools import partial
 import pandas as pd
 from scritmo import Beta
@@ -37,12 +30,12 @@ def train_ritmo(
     train_par_only=None,
 ):
     """
-    Train the deterministic Tempo model with an efficient DataLoader for batching over epochs.
+    Minimize the loss of ``model`` with Adam, in minibatches of cells.
 
     Args:
-        model: DeterministicTempoModel instance
-        data: Data tensor [Nx, Nc, Ng]
-        mp: Model parameters dictionary (Note: 'counts' is no longer modified)
+        model: A built Scritmo model
+        data: Data tensor [Nx, Nc, Ng], the same counts in every row of the first axis
+        data_u: The same for the unspliced counts
         n_epochs: Number of full passes over the dataset
         learning_rate: Learning rate for Adam optimizer
         betas: Beta parameters for Adam optimizer
@@ -61,7 +54,7 @@ def train_ritmo(
     if train_par_only is not None:
         optimizer = torch.optim.Adam(
             (p for n, p in model.named_parameters() if n.startswith(train_par_only)),
-            lr=1e-3,
+            lr=learning_rate,
         )
     else:
         optimizer = torch.optim.Adam(model.parameters(), lr=learning_rate, betas=betas)
@@ -70,25 +63,16 @@ def train_ritmo(
     if batch_size is None or batch_size >= Nc:
         batch_size = Nc
 
-    # Permute data from [Nx, Nc, Ng] -> [Nc, Nx, Ng]
-    data_permuted = data.permute(1, 0, 2)
-
-    # Create a tensor of original indices
-    original_indices = torch.arange(Nc)
-
-    tensors_to_load = [data_permuted, original_indices]
-
-    # Handle unspliced data
-    if model.unspliced_mode and data_u is not None:
-        data_u_permuted = data_u.permute(1, 0, 2)
-        # HOPEFULLY IT WORKS
-        insert_idx = 1
-        tensors_to_load.insert(insert_idx, data_u_permuted)
-
-    # 2. Create TensorDataset and DataLoader
-    dataset = TensorDataset(*tensors_to_load)
+    # The rows of ``data`` are copies of each other, one per grid point: one is enough, the
+    # likelihood broadcasts it. The loader only draws the cells of each batch.
+    data = data[:1]
+    use_u = model.unspliced_mode and data_u is not None
+    data_u_row = data_u[:1] if use_u else None
     dataloader = DataLoader(
-        dataset, batch_size=batch_size, shuffle=True, drop_last=True
+        TensorDataset(torch.arange(Nc)),
+        batch_size=batch_size,
+        shuffle=True,
+        drop_last=True,
     )
 
     # This list will store the average loss for each epoch
@@ -109,34 +93,14 @@ def train_ritmo(
         batch_losses = []
 
         # Inner loop for batches
-        for batch in dataloader:
-            # Reset batch-specific data
-            batch_data_u = None
-
-            # --- Unpack the batch based on model mode ---
-            # This logic robustly unpacks based on what's in tensors_to_load
-
-            # Start with core data
-            batch_data_permuted = batch[0]
-            current_idx = 1
-
-            if model.unspliced_mode and data_u is not None:
-                batch_data_u_permuted = batch[current_idx]
-                batch_data_u = batch_data_u_permuted.permute(1, 0, 2)
-                current_idx += 1
-
-            indices = batch[current_idx]
-            # --- End Unpacking ---
-
-            # Permute main batch data
-            batch_data = batch_data_permuted.permute(1, 0, 2)
-
-            # Forward pass
+        for (cells,) in dataloader:
+            cells = cells.to(data.device)
             loss = model(
-                batch_data, y_u=batch_data_u, indices=indices
+                data[:, cells],
+                y_u=data_u_row[:, cells] if use_u else None,
+                indices=cells,
+                prior_weight=len(cells) / Nc,
             )
-
-            ########## rest of code
 
             # Backward pass and optimize
             optimizer.zero_grad()
@@ -151,17 +115,15 @@ def train_ritmo(
             avg_epoch_loss = sum(batch_losses) / len(batch_losses)
             epoch_losses.append(avg_epoch_loss)
 
-        
-
         if compute_posteriors:
             with torch.no_grad():
                 posterior_xc = model.get_phase_posteriors(
-                    data,  y_u=data_u, method="sum"
+                    data, y_u=data_u_row, method="sum"
                 )
-                post_mode_c = compute_posterior_mean(
+                post_mean_c = compute_posterior_mean(
                     posterior_xc, phi_x=model.posterior_grid(posterior_xc.shape[0])
                 )
-                _, aligned_mad = optimal_shift(post_mode_c, true_phase, verbose=False)
+                _, aligned_mad = optimal_shift(post_mean_c, true_phase, verbose=False)
                 mad_epochs.append(aligned_mad)
 
         # Update the postfix of the single, outer progress bar to show current loss
@@ -229,6 +191,8 @@ def fit_model(
     true_phase=None,
     n_theta_post=24,
     posterior_cell_chunk=None,
+    engine="mle",
+    engine_options=None,
 ):
     """
     Fit an unbuilt :class:`~scritmo.ml.model.scritmo.Scritmo` to ``adata``.
@@ -255,10 +219,22 @@ def fit_model(
     if context is None:
         context = np.ones(adata.n_obs)
 
-    if init_mean == True:
+    # one library size for the mesor GLM, the model and later its technical twin
+    counts = library_size(
+        adata, counts, layer=layer, genes=params_g.index, context="fit"
+    )
+
+    if init_mean:
+        genes_in = params_g.index
         params_g = glm_warm_start(
             adata, params_g, counts, layer, cfg["noise_model"], phase_range
         )
+        # per gene inputs follow the genes the GLM kept
+        kept = genes_in.get_indexer(params_g.index)
+        if weights_g is not None:
+            weights_g = np.asarray(weights_g)[kept]
+        if phi_init is not None and not isinstance(phi_init, pd.Series):
+            phi_init = np.asarray(phi_init, dtype=float)[kept]
 
     if kill_amps:
         params_g.kill_amps()
@@ -326,13 +302,36 @@ def fit_model(
         learning_rate=learning_rate,
     )
 
-    if true_phase is not None and not model.fixed_cell_mode:
+    if engine != "mle":
+        from ..bayes.draws import GeneDraws, set_parameters
+        from ..bayes.engines import fit_engine
+
+        target, flat, info = fit_engine(
+            model, data_c, engine, template_phase=mp["params_g"]["phase"].values,
+            **(engine_options or {}),
+        )
+        values = {n: nmp(x) for n, x in target.split(flat).items()}
+        model.draws_ = GeneDraws(values, model.genes, engine, info)
+        set_parameters(model, model.draws_.mean())
+        losses, mad_epochs = -info.get("elbo", np.empty(0)) / adata.n_obs, None
+    elif true_phase is not None and not model.fixed_cell_mode:
         losses, mad_epochs = train_fn(true_phase=true_phase)
     else:
         losses = train_fn()
         mad_epochs = None
     model.losses_ = losses
     model.mad_epochs_ = mad_epochs
+
+    if engine != "mle":
+        # while still on the training device: phases averaged over the draws
+        from ..bayes import draws as bd
+
+        bd.measure_shift(model, model.draws_, data_c, model.counts,
+                         cell_chunk=posterior_cell_chunk)
+        over_draws = bd.phase_statistics(*bd.cell_posteriors_over_draws(
+            model, model.draws_, data_c, model.counts, n_theta_post,
+            cell_chunk=posterior_cell_chunk,
+        ))
 
     # move the model to "cpu"
     model.to("cpu")
@@ -346,6 +345,9 @@ def fit_model(
         model.get_inferred_phases(
             data_c, y_u=data_u_c, n_theta=n_theta_post, cell_chunk=posterior_cell_chunk
         )
+
+    if engine != "mle":
+        model.__dict__.update(over_draws)
 
     model.params_g_inf = model.get_parameter_dataframe()
     return data_c, data_u_c
@@ -490,12 +492,12 @@ def warmup_and_train(
         the fit, sets the harmonic order, and centers the ``k_beta`` prior. An
         optional "disp" column warm-starts the dispersion.
     counts : array-like, optional
-        Per-cell library sizes used as the NB offset. Defaults to the summed
-        ``layer``. **Pass the genome-wide depth vector whenever ``adata`` holds only
-        a gene subset**: the realized sum over a handful of oscillating genes is
-        itself phase-dependent, which divides the signal back out. The same vector
-        must then go to ``cmodel.estimate_phase_desynchrony(library_size_vec=...)``,
-        or the real data and its technical twin sit on different offset bases.
+        Genome wide library size of each cell, used as the NB offset. Defaults to the
+        sum of ``layer``, which needs an ``adata`` with the whole genome. **Required
+        when ``adata`` holds only some genes**: their sum is far too small and depends
+        on the phase. A library size that is the sum over the modelled genes is
+        refused, given or not (:mod:`scritmo.library_size`). The technical twin uses
+        the same values by default.
     layer : str, default "spliced"
         AnnData layer to fit. None uses ``adata.X``.
     fix_phase : bool, default False
@@ -503,7 +505,10 @@ def warmup_and_train(
     k_beta : float or None, default 0.2
         Concentration of the soft Von-Mises prior pulling each acrophase toward
         ``params_g["phase"]``. None disables the prior entirely (see the regime
-        table above). The paper runs use 2.0.
+        table above). It counts once over all cells, so its pull fades as cells are
+        added. The paper runs state 2.0, but a bug made the prior hundreds of times
+        stronger (``n_theta`` times the number of minibatches); set
+        ``Scritmo.legacy_phase_prior = True`` before the fit to reproduce them.
     phi_init : pd.Series or array-like, optional
         Cold-start values for the acrophases, decoupled from the prior center: the
         prior stays on ``params_g["phase"]`` while training starts here instead.

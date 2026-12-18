@@ -26,22 +26,14 @@ def circular_deviation(x, y, period):
 
 def circular_square_error(x, y, period):
     """
-    It computes the circular absolute deviation between two vectors x and y
+    It computes the squared circular deviation between two vectors x and y
     PASS SQUEEZED ARRAYS
     Inputs:
     x: phase array
     y: phase array
     period: period of the circular variable
     """
-    if x.ndim > 1 or y.ndim > 1:
-        print(
-            "WARNING: Both x and y must be 1D arrays, or output of the function will be wrong"
-        )
-    x, y = x % period, y % period
-    v1 = (x.squeeze() - y.squeeze()) ** 2
-    v2 = (period - v1) ** 2
-
-    return np.minimum(v1, v2)
+    return circular_deviation(x, y, period) ** 2
 
 
 def median_SE(x, y, period):
@@ -150,6 +142,11 @@ def _grid(n, phi_x=None):
     return phi_x
 
 
+def _resultant(l_xc, phis):
+    """Mean resultant (complex) of each column of a normalized discrete posterior."""
+    return np.sum(np.exp(1j * phis) * l_xc.T, axis=-1)
+
+
 def compute_posterior_statistics(l_xc, phi_x=None):
     """
     Compute posterior circular statistics.
@@ -160,10 +157,9 @@ def compute_posterior_statistics(l_xc, phi_x=None):
     """
     l_xc = l_xc / l_xc.sum(axis=0)
     phis = _grid(l_xc.shape[0], phi_x)
-    post_mean_c = np.apply_along_axis(circ_mean_P, 0, l_xc, phis)
-    post_var_c = np.apply_along_axis(circ_var_P, 0, l_xc, phis)
-    post_std_c = np.apply_along_axis(circ_std_P, 0, l_xc, phis)
-    return post_mean_c, post_var_c, post_std_c
+    z = _resultant(l_xc, phis)
+    R = np.abs(z)
+    return np.angle(z) % (2 * np.pi), 1 - R, np.sqrt(-2 * np.log(R))
 
 
 def compute_posterior_mean(l_xc, phi_x=None):
@@ -174,8 +170,7 @@ def compute_posterior_mean(l_xc, phi_x=None):
     """
     l_xc = l_xc / l_xc.sum(axis=0)
     phis = _grid(l_xc.shape[0], phi_x)
-    post_mean_c = np.apply_along_axis(circ_mean_P, 0, l_xc, phis)
-    return post_mean_c
+    return np.angle(_resultant(l_xc, phis)) % (2 * np.pi)
 
 
 def compute_posterior_mode(l_xc, phi_x=None):

@@ -139,6 +139,23 @@ def count_distribution(noise_model, E_xcg, disp, counts):
     raise NotImplementedError(f"Noise model '{noise_model}' is not implemented.")
 
 
+def nb_log_prob(y, E_xcg, disp, counts):
+    """
+    Log probability of ``y`` under the negative binomial of :func:`count_distribution`.
+
+    Same value (without the clamp on p), several times faster when ``y`` has one row for
+    the whole phase grid: the gamma functions do not depend on the phase, so they are
+    computed once per count.
+    """
+    r = 1.0 / disp
+    z = E_xcg + torch.log(counts) + torch.log(disp)
+    # in double: at small dispersion this is the difference of two huge numbers
+    y64, r64 = y.double(), r.double()
+    const = torch.lgamma(y64 + r64) - torch.lgamma(r64) - torch.lgamma(y64 + 1.0)
+    const = const.to(E_xcg.dtype)
+    return const + y * z - (y + r) * torch.nn.functional.softplus(z)
+
+
 # --------------------------------------------------------------------------
 # integration over the phase grid
 # --------------------------------------------------------------------------

@@ -15,6 +15,10 @@ import pandas as pd
 from scipy.optimize import minimize
 from scipy.stats import nbinom as scipy_nbinom
 
+from scritmo.library_size import library_size
+
+from ..utils import nmp
+
 
 def fit_null_model(model, adata, layer=None, counts=None, phase_estimator="mode", mask=None):
     """
@@ -27,7 +31,7 @@ def fit_null_model(model, adata, layer=None, counts=None, phase_estimator="mode"
     Args:
         adata  : AnnData object whose var_names cover model.genes.
         layer  : Layer to use for counts (None → adata.X).
-        counts : (Nc,) library-size vector; computed from data if None.
+        counts : (Nc,) library-size vector; None uses the one of the fit.
         mask   : Boolean or integer index array selecting a subset of cells
                  from the full training set (indexes into model.post_mode_c).
                  Use this when adata/counts are already a subset so that
@@ -48,28 +52,12 @@ def fit_null_model(model, adata, layer=None, counts=None, phase_estimator="mode"
 
     # ---- data -------------------------------------------------------
     genes = model.genes
-    if layer is None:
-        Y = adata[:, genes].X
-    else:
-        Y = adata[:, genes].layers[layer]
-    try:
-        Y = Y.toarray()
-    except AttributeError:
-        Y = np.asarray(Y)
-    Y = Y.astype(float)  # (Nc, Ng)
+    Y, counts = _counts_and_library(model, adata, layer, counts, mask)
     Nc, Ng = Y.shape
-
-    if counts is None:
-        raw = adata.X if layer is None else adata.layers[layer]
-        counts = np.asarray(raw.sum(1)).squeeze().astype(float)
-    counts = np.asarray(counts).squeeze().astype(float)
 
     # ---- initialisation from trained model --------------------------
     a0_init = nmp(model.m_g).squeeze()  # (Ng,)
-    if hasattr(model, "disp"):
-        disp_init = np.asarray(model.disp).squeeze()
-    else:
-        disp_init = nmp(model.log_disp.exp()).squeeze()
+    disp_init = _dispersion(model, Ng)
 
     # ---- fit null model per gene ------------------------------------
     a0_null = np.empty(Ng)
@@ -177,7 +165,7 @@ def rhythmic_evidence_per_cell(
         adata  : AnnData whose var_names cover ``model.genes``.
         layer  : Layer to use for counts (None → adata.X). Same convention as
                  :func:`fit_null_model`.
-        counts : (Nc,) library-size vector; summed from the data if None.
+        counts : (Nc,) library-size vector; None uses the one of the fit.
         phase_estimator : "mode" (MAP, default) or "mean" posterior phase (only
                  used for the ``"map"`` full term).
         mask   : Boolean/integer index selecting a subset of cells from the full
@@ -199,37 +187,19 @@ def rhythmic_evidence_per_cell(
         and, when their length matches Nc, ``post_std_c`` and ``post_mode_c``
         carried through for convenient joint reporting with σ_u.
     """
-    from ..utils import nmp
     from scipy.special import logsumexp
 
     # ---- data (mirror fit_null_model) -------------------------------
     genes = model.genes
-    if layer is None:
-        Y = adata[:, genes].X
-    else:
-        Y = adata[:, genes].layers[layer]
-    try:
-        Y = Y.toarray()
-    except AttributeError:
-        Y = np.asarray(Y)
-    Y = Y.astype(float)  # (Nc, Ng)
+    Y, counts = _counts_and_library(model, adata, layer, counts, mask)
     Nc, Ng = Y.shape
-
-    if counts is None:
-        raw = adata.X if layer is None else adata.layers[layer]
-        counts = np.asarray(raw.sum(1)).squeeze().astype(float)
-    counts = np.asarray(counts).squeeze().astype(float)
 
     # ---- fitted template + per-cell MAP phase -----------------------
     params_inf = model.get_parameter_dataframe()
     a0_f = params_inf["a_0"].values  # (Ng,)
     amp_f = params_inf["amp"].values  # (Ng,)
     phase_f = params_inf["phase"].values  # (Ng,)
-    if hasattr(model, "disp"):
-        disp_f = np.asarray(model.disp).squeeze()
-    else:
-        disp_f = nmp(model.log_disp.exp()).squeeze()
-    disp_f = np.broadcast_to(disp_f, (Ng,))  # scalar or per-gene → (Ng,)
+    disp_f = _dispersion(model, Ng)
 
     if phase_estimator == "mode":
         phases_c = model.post_mode_c
@@ -336,24 +306,9 @@ def per_gene_residuals(
         for the per-gene residual pattern, or over genes (per row) for a per-cell
         diffuse-quality score.
     """
-    from ..utils import nmp
-
     genes = model.genes
-    if layer is None:
-        Y = adata[:, genes].X
-    else:
-        Y = adata[:, genes].layers[layer]
-    try:
-        Y = Y.toarray()
-    except AttributeError:
-        Y = np.asarray(Y)
-    Y = Y.astype(float)  # (Nc, Ng)
+    Y, counts = _counts_and_library(model, adata, layer, counts, mask)
     Nc, Ng = Y.shape
-
-    if counts is None:
-        raw = adata.X if layer is None else adata.layers[layer]
-        counts = np.asarray(raw.sum(1)).squeeze().astype(float)
-    counts = np.asarray(counts).squeeze().astype(float)
 
     params_inf = model.get_parameter_dataframe()
     a0_f = params_inf["a_0"].values
@@ -380,6 +335,25 @@ def per_gene_residuals(
 
 
 # ------------------------------------------------------------------ helpers
+
+
+def _counts_and_library(model, adata, layer, counts, mask):
+    """Counts of the modelled genes [cells, genes] and the genome wide library sizes."""
+    Y = adata[:, model.genes]
+    Y = Y.X if layer is None else Y.layers[layer]
+    Y = Y.toarray() if hasattr(Y, "toarray") else np.asarray(Y)
+    fitted = nmp(model.counts).reshape(-1)
+    counts = library_size(
+        adata, counts, layer=layer, genes=model.genes,
+        fitted=fitted if mask is None else fitted[mask], context="null model",
+    )
+    return Y.astype(float), counts.astype(float)
+
+
+def _dispersion(model, n_genes):
+    """Fitted dispersion per gene (one value is repeated for every gene)."""
+    disp = model.disp if hasattr(model, "disp") else nmp(model.log_disp.exp())
+    return np.broadcast_to(np.asarray(disp).squeeze(), (n_genes,))
 
 
 def _fit_null_gene(y_g, counts, a0_init, disp_init):

@@ -2,7 +2,8 @@ import numpy as np
 import torch
 import warnings
 from pathlib import Path
-from scritmo import Beta, optimal_shift, check_library_size_fallback
+from scritmo import Beta, optimal_shift
+from scritmo.library_size import library_size
 import pandas as pd
 import json
 from scipy.stats import circstd, circmean
@@ -385,7 +386,8 @@ def assemble_mp(
     params_g_init : pd.DataFrame
         DataFrame with the model parameters for each gene.
     counts : np.ndarray
-        Array with the counts for each cell.
+        Genome wide library size of each cell, see `scritmo.library_size`. None sums
+        `layer`, which needs an AnnData with the whole genome.
     labels : np.ndarray or None
         Per-cell context labels (legacy). None means "one global context" and is
         turned into a vector of ones by the model.
@@ -437,13 +439,9 @@ def assemble_mp(
             data_u_c = data_u_c.unsqueeze(0)
         mp["unspliced_mode"] = True
 
-    if counts is None:
-        counts = check_library_size_fallback(adata, layer=layer, context="assemble_mp")
-
-    if counts.ndim == 1:
-        counts = counts.squeeze()[:, None]
-    if type(counts) is pd.DataFrame:
-        counts = counts.values
+    counts = library_size(
+        adata, counts, layer=layer, genes=genes, context="assemble_mp"
+    )[:, None]
 
     mp["counts"] = torch.tensor(counts, dtype=torch.float32, device=device)
     mp["weights_g"] = (

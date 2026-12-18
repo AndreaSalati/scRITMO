@@ -10,6 +10,7 @@ import warnings
 import numpy as np
 
 from scritmo import cSTD, cstd2R, rh
+from ..simulations.utils import assign_replicates
 from ..utils import resolve_device
 from .results import create_results_dataframe, desync_results
 from .deconvolution import aggregate_technical_deconvolution
@@ -201,9 +202,11 @@ def estimate_phase_desynchrony(
     n_epochs_training : int, default 0
         Re-training epochs on the simulated twin (0 = reuse current gene params).
     n_replicates_sim : int, optional
-        Number of simulated replicates per group.
+        Split each group at random into this many parts in the twin. None: as many as
+        ``n_replicates_real``.
     library_size_vec : array-like, optional
-        Per-cell library sizes for the simulated population (defaults to data).
+        Genome wide library size per cell. None (recommended): the one the model was
+        fitted with. See :mod:`scritmo.library_size`.
     n_sim_runs : int, default 5
         Number of independent simulation runs to average the technical floor over.
     posterior_cell_chunk : int, optional
@@ -219,9 +222,9 @@ def estimate_phase_desynchrony(
     metrics : dict, optional
         Custom metric callables forwarded to :func:`desync_results`.
     n_replicates_real : int, optional
-        Bootstrap replicates for the real-data aggregation.
+        Split the cells of each group at random into this many parts, one row each.
     seed_real : int, default 42
-        RNG seed for the real-data bootstrap.
+        Seed of that split.
     seed_sim : int, optional
         RNG seed for the simulation.
     sigma_tech_method : {"subtraction", "grid", "deconvolution", "hierarchical"}, default "subtraction"
@@ -385,8 +388,14 @@ def estimate_phase_desynchrony(
         post, phi_h = cell_posteriors(
             model, adata, layer=layer, n_theta=n_theta_hier,
             library_size_vec=library_size_vec, cell_chunk=posterior_cell_chunk)
+        df_hier = df_real
+        if n_replicates_real is not None:
+            # the same split and names as in desync_results
+            df_hier = df_real.astype({c: str for c in _gcols})
+            part = assign_replicates(df_hier, _gcols, n_replicates_real, seed_real)
+            df_hier[_gcols[-1]] += "_" + (part + 1).astype(str)
         hier_table = aggregate_hierarchical(
-            post, phi_h, df_real, _gcols, shared=hier_shared, cell_mask=cell_mask)
+            post, phi_h, df_hier, _gcols, shared=hier_shared, cell_mask=cell_mask)
         # placeholder technical table: Technical_cSTD is filled in from Data and sigma below
         tech_agg = hier_table[_gcols].copy()
         tech_agg["Technical_cSTD"] = np.nan
@@ -458,7 +467,9 @@ def estimate_phase_desynchrony(
             device=device,
             return_sim_data=True,
             n_epochs_training=n_epochs_training,
-            n_replicates=n_replicates_sim,
+            # the twin needs the same parts as the data, or their rows do not match
+            n_replicates=n_replicates_real if n_replicates_sim is None else n_replicates_sim,
+            seed_replicates=seed_real,
             seed_sim=seed_sim,
             library_size_vec=library_size_vec,
             n_sim_runs=n_sim_runs,

@@ -21,6 +21,7 @@ import numpy as np
 import pandas as pd
 
 from scritmo import rh
+from scritmo.library_size import library_size
 
 CHI2_1_95 = 1.92  # half of the chi2_1 95% quantile (3.84)
 
@@ -137,9 +138,7 @@ def cell_posteriors(model, adata, layer="spliced", n_theta=240, library_size_vec
 
     The posterior is the likelihood (``get_phase_posteriors`` adds no phase prior). The grid
     is finer than the one used for the fit, since sigma_bio of about 1 h needs well under 1 h
-    spacing. ``library_size_vec`` must be the genome wide library size, as for the fit;
-    None uses ``model.counts`` (the fit's own size factor), never the sum over the modelled
-    genes.
+    spacing. ``library_size_vec`` is the genome wide library size; None uses the one of the fit.
     """
     import torch
 
@@ -147,17 +146,9 @@ def cell_posteriors(model, adata, layer="spliced", n_theta=240, library_size_vec
     X = adata[:, list(model.genes)].layers[layer]
     X = X.toarray() if hasattr(X, "toarray") else np.asarray(X)
     y = torch.tensor(X, dtype=torch.float32, device=dev).unsqueeze(0)
-    if library_size_vec is None:
-        counts = model.counts
-        if counts.shape[0] != adata.n_obs:
-            raise ValueError(
-                "model.counts does not match adata; pass library_size_vec (the genome wide "
-                "library size per cell)."
-            )
-        counts = counts.to(dev)
-    else:
-        counts = torch.tensor(np.asarray(library_size_vec, dtype=np.float32).reshape(-1, 1),
-                              device=dev)
+    counts = library_size(adata, library_size_vec, layer=layer, genes=model.genes,
+                          fitted=model.counts, context="cell_posteriors")
+    counts = torch.tensor(counts.astype(np.float32).reshape(-1, 1), device=dev)
     post = model.get_phase_posteriors(y, counts=counts, n_theta=n_theta, cell_chunk=cell_chunk)
     return np.asarray(post), np.arange(n_theta) * 2 * np.pi / n_theta
 

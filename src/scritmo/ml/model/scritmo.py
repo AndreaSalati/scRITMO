@@ -133,6 +133,11 @@ class Scritmo(nn.Module, UnsplicedMixin):
     live: there it is just the ``adata.obs`` column used to group samples.
     """
 
+    # True: the prior on the gene phases acts as in the published fits, n_theta times too
+    # strong and once per minibatch. Only to reproduce them; set it on the class before the
+    # fit: ``Scritmo.legacy_phase_prior = True``. A model keeps the value it was made with.
+    legacy_phase_prior = False
+
     def __init__(
         self,
         mp=None,
@@ -221,6 +226,7 @@ class Scritmo(nn.Module, UnsplicedMixin):
                 Estimator form only, see above.
         """
         super().__init__()
+        self.legacy_phase_prior = type(self).legacy_phase_prior
         self.config = dict(
             context_mode=context_mode,
             fix_phase=fix_phase,
@@ -252,6 +258,10 @@ class Scritmo(nn.Module, UnsplicedMixin):
 
         self.Nx, self.Nc, self.Ng = y.shape
         self.nh = mp["params_g"].num_harmonics()
+        if self.nh > 1:
+            raise NotImplementedError(
+                f"The model has one harmonic per gene, params_g has {self.nh}."
+            )
         self.dev = y.device
 
         # Per-cell context labels are optional: absent or None means one global
@@ -403,6 +413,8 @@ class Scritmo(nn.Module, UnsplicedMixin):
         super().__setstate__(state)
         if "_built" not in self.__dict__:
             self._built = True
+        # fitted before the prior was corrected: train on as it was fitted
+        self.__dict__.setdefault("legacy_phase_prior", True)
         if "config" not in self.__dict__:
             cfg = dict(_DEFAULTS)
             for k in _LEGACY_ARGS:
@@ -591,6 +603,8 @@ class Scritmo(nn.Module, UnsplicedMixin):
         true_phase=None,
         n_theta_post=24,
         posterior_cell_chunk=None,
+        engine="mle",
+        engine_options=None,
     ):
         """
         Fit the model to ``adata`` and infer a phase posterior for every cell.
@@ -605,6 +619,23 @@ class Scritmo(nn.Module, UnsplicedMixin):
         or a per-cell array. ``params_g`` is not modified. Every argument has the
         meaning documented in :func:`scritmo.ml.warmup_and_train`.
 
+        Args:
+            engine: "mle" (default) finds one best value per gene parameter. "svi" and
+                "nuts" sample their posterior (:mod:`scritmo.ml.bayes`); "nuts" is the
+                reference and needs Pyro. With these two:
+
+                - :attr:`draws_` holds the draws and :attr:`params_summary_` the mean, SD
+                  and interval per gene; :attr:`params_` is the mean;
+                - the cell phases are averaged over the draws, so their spread contains
+                  the uncertainty of the gene parameters (not the shared shift of all
+                  phases, see :mod:`scritmo.ml.bayes.draws`);
+                - :meth:`desynchrony` runs once per draw;
+                - ``k_beta``, ``n_epochs``, ``batch_size``, ``learning_rate`` and
+                  ``true_phase`` are not used.
+            engine_options: For "svi" and "nuts": ``priors`` (a
+                :class:`scritmo.ml.bayes.Priors`), ``seed``, ``n_draws``, and the options
+                of :func:`scritmo.ml.bayes.engines.svi` or ``nuts``.
+
         Returns:
             self
         """
@@ -617,6 +648,7 @@ class Scritmo(nn.Module, UnsplicedMixin):
             n_epochs=n_epochs, batch_size=batch_size, learning_rate=learning_rate,
             true_phase=true_phase, n_theta_post=n_theta_post,
             posterior_cell_chunk=posterior_cell_chunk,
+            engine=engine, engine_options=engine_options,
         )
         return self
 
@@ -630,6 +662,7 @@ class Scritmo(nn.Module, UnsplicedMixin):
             config = self.config
             self.__dict__.clear()
             nn.Module.__init__(self)
+            self.legacy_phase_prior = type(self).legacy_phase_prior
             self.config = config
             self._built = False
         kw["counts"] = _obs_or_array(adata, kw.get("counts"), "counts")
@@ -659,6 +692,11 @@ class Scritmo(nn.Module, UnsplicedMixin):
         if "params_g_inf" in self.__dict__:
             return self.__dict__["params_g_inf"]
         return self.get_parameter_dataframe()
+
+    @property
+    def params_summary_(self):
+        """Mean, SD and 95% interval per gene parameter (engines "svi" and "nuts")."""
+        return self._result("draws_").summary(self)
 
     def _result(self, name):
         if name not in self.__dict__:
@@ -697,6 +735,12 @@ class Scritmo(nn.Module, UnsplicedMixin):
         work.get_inferred_phases(
             data_c, counts=mp["counts"], n_theta=n_theta, cell_chunk=cell_chunk
         )
+        if "draws_" in self.__dict__:
+            from ..bayes import draws as bd
+
+            work.__dict__.update(bd.phase_statistics(*bd.cell_posteriors_over_draws(
+                work, self.draws_, data_c, mp["counts"], n_theta, cell_chunk=cell_chunk
+            )))
         return pd.DataFrame(
             {
                 "phase": work.post_mode_c,
@@ -756,6 +800,8 @@ class Scritmo(nn.Module, UnsplicedMixin):
                 is accepted as "subtraction", and "deconvolution" with
                 ``deconv_form="vector"`` as "grid", with a ``DeprecationWarning``.
             layer: Count layer.
+            n_draws, level: With engine "svi" or "nuts" only: draws to use (20) and width
+                of the interval (0.95) of :func:`scritmo.ml.bayes.draws.desynchrony_over_draws`.
             **kwargs: Any other argument of :func:`scritmo.ml.desync.estimate_phase_desynchrony`.
 
         Returns:
@@ -765,16 +811,27 @@ class Scritmo(nn.Module, UnsplicedMixin):
         method, _ = _resolve_sigma_tech_method(
             method, kwargs.get("deconv_form", "vector"), stacklevel=3
         )
-        added = context_key is None and "context" not in adata.obs
+        common = dict(
+            ext_phase=ext_phase, context_col=context_key, sample_col=sample_key,
+            ext_time_col=ext_time_key, layer=layer, sigma_tech_method=method,
+        )
+        # without a context_key the pipeline writes its own "context" column
+        had = adata.obs["context"].copy() if "context" in adata.obs else None
         try:
-            return _estimate_phase_desynchrony(
-                self, adata, ext_phase=ext_phase, context_col=context_key,
-                sample_col=sample_key, ext_time_col=ext_time_key, layer=layer,
-                sigma_tech_method=method, **kwargs,
-            )
+            if "draws_" in self.__dict__:
+                from ..bayes.draws import desynchrony_over_draws
+
+                table, self.desync_draws_ = desynchrony_over_draws(
+                    self, adata, **common, **kwargs
+                )
+                return table
+            return _estimate_phase_desynchrony(self, adata, **common, **kwargs)
         finally:
-            if added and "context" in adata.obs:
-                del adata.obs["context"]
+            if context_key is None:
+                if had is not None:
+                    adata.obs["context"] = had
+                elif "context" in adata.obs:
+                    del adata.obs["context"]
 
     # ------------------------------------------------------------------
     # likelihood (maths in likelihood.py)
@@ -869,11 +926,13 @@ class Scritmo(nn.Module, UnsplicedMixin):
             prior_g = log_von_mises(self.acrophase, self.prior_g, self.k_beta)
             return prior_g.sum()
 
-    def forward(self, y, indices=slice(None), y_u=None, **kwargs):
+    def forward(self, y, indices=slice(None), y_u=None, prior_weight=1.0, **kwargs):
         """
-        Forward pass with category-specific intercepts.
-        the data y is already been batched. But the indices are still
-        needed for the celltypes.
+        Minus the log posterior of the gene parameters, up to a constant.
+
+        ``y`` holds the counts of the cells ``indices``. ``prior_weight`` is the share of
+        all cells that they are: summed over the minibatches of an epoch, the prior on the
+        gene phases then counts once, like each cell.
         """
 
         dist = self.nb_dist(indices=indices)
@@ -888,8 +947,6 @@ class Scritmo(nn.Module, UnsplicedMixin):
             ll_u_xcg = dist_u.log_prob(y_u)  # Unspliced log-likelihood
             #  the unspliced loss is added to the spliced one
             ll_xcg = ll_xcg + ll_u_xcg  # Combine likelihoods
-
-        Nb = ll_xcg.shape[0]
 
         # cells priors
         loss = tt(0.0, device=self.dev)
@@ -923,10 +980,30 @@ class Scritmo(nn.Module, UnsplicedMixin):
                 loss = loss - self.entropy_factor * Nc * H
                 self.last_entropy = H.item()
 
-        loss_beta = -self.beta_prior()
-        loss += loss_like + loss_beta * Nb
+        if self.legacy_phase_prior:
+            prior_weight = ll_xcg.shape[0]
+        loss += loss_like - self.beta_prior() * prior_weight
 
         return loss
+
+    def cell_log_likelihood(self, y, indices=slice(None)):
+        """
+        Log likelihood of each cell given the gene parameters, its phase summed out.
+
+        ``y`` holds the counts of the cells ``indices``, [1 or Nx, cells, genes]. Used by
+        the Bayesian engines (:mod:`scritmo.ml.bayes`); no prior on the gene parameters.
+        """
+        E_xcg, disp, counts = self.model_formula(indices)
+        if self.noise_model == "nb":
+            ll_xcg = lik.nb_log_prob(y, E_xcg, disp, counts)
+        else:
+            dist = lik.count_distribution(self.noise_model, E_xcg, disp, counts)
+            ll_xcg = dist.log_prob(y)
+        ll_xc = (ll_xcg * self.weights_g).sum(2)
+        l_c, max_c = self.marginalize_theta(
+            ll_xc, self.cell_prior(indices), method=self.method
+        )
+        return torch.log(l_c) + max_c.squeeze(0)
 
     vectorized_simpson = staticmethod(lik.periodic_simpson)
 
@@ -1005,7 +1082,29 @@ class Scritmo(nn.Module, UnsplicedMixin):
                 scales as (n_theta, Nc, Ng); for large cell types this exceeds
                 GPU memory, so chunking over cells keeps it tractable. Results
                 are identical to the unchunked path (default None).
+
         Returns:
+            Posterior density, [n_theta, Nc] (it integrates to 1 over the phase). With
+            ``return_all``: ``(posterior, likelihood, prior, log_mle_c)``.
+        """
+        posterior_xc, log_mle_c = self._phase_posteriors(
+            y, y_u, method, counts, n_theta, cell_chunk
+        )
+        if len(posterior_xc) != self.Nx:
+            posterior_xc = posterior_xc * (len(posterior_xc) / self.Nx)
+        if not return_all:
+            return posterior_xc
+        # with a flat phase prior the normalized likelihood is the posterior; prior_xc
+        # is kept for API compatibility
+        prior_xc = nmp(self.normalize_log_dist(self.cell_prior(), method=method))
+        return posterior_xc, posterior_xc, prior_xc, log_mle_c
+
+    def _phase_posteriors(self, y, y_u, method, counts, n_theta, cell_chunk):
+        """
+        :meth:`get_phase_posteriors` up to a constant when ``n_theta`` is not ``Nx``.
+
+        The published phases and their spread come from these float32 numbers; rescaling
+        them first changes the last digits.
         """
         if self.fixed_cell_mode:
             raise RuntimeError("Cannot compute phase posteriors in fixed-phase mode.")
@@ -1024,10 +1123,9 @@ class Scritmo(nn.Module, UnsplicedMixin):
                     "Counts must be provided when evaluating on new cells."
                 )
             else:
-                # adjust the Nc dependent parameters, first X. Without an explicit
-                # n_theta, keep the model's own grid size (y then carries Nx rows).
-                n_grid = n_theta if n_theta is not None else self.Nx
-                phi_x_tensor = self.phase_grid(n_grid, device=self.m_g.device)
+                # rebuild what depends on Nc, on the model's own grid (any other
+                # n_theta gets its design matrix in model_formula)
+                phi_x_tensor = self.phase_grid(self.Nx, device=self.m_g.device)
                 self.register_buffer("X", lik.grid_design(phi_x_tensor, self.nh, self.Nc))
                 # adjust dm
                 self.register_buffer("dm", self.design_matrix(np.ones(self.Nc)))
@@ -1044,17 +1142,10 @@ class Scritmo(nn.Module, UnsplicedMixin):
                 c1 = min(c0 + cell_chunk, Nc_total)
                 idx = slice(c0, c1)
 
-                # build the (n_theta, chunk, Ng) data slice for this chunk
-                if n_theta is not None:
-                    y_c = y[0, idx, :].unsqueeze(0).repeat(n_theta, 1, 1)
-                    y_u_c = (
-                        y_u[0, idx, :].unsqueeze(0).repeat(n_theta, 1, 1)
-                        if y_u is not None
-                        else None
-                    )
-                else:
-                    y_c = y[:, idx, :]
-                    y_u_c = y_u[:, idx, :] if y_u is not None else None
+                # with n_theta given, one row of y broadcasts over the new grid
+                rows = slice(None) if n_theta is None else slice(0, 1)
+                y_c = y[rows, idx, :]
+                y_u_c = y_u[rows, idx, :] if y_u is not None else None
                 counts_c = counts[idx] if counts is not None else None
 
                 dist = self.nb_dist(indices=idx, counts=counts_c, n_theta=n_theta)
@@ -1080,15 +1171,7 @@ class Scritmo(nn.Module, UnsplicedMixin):
         posterior_xc = np.concatenate(post_chunks, axis=1)
         log_mle_c = np.concatenate(lmle_chunks, axis=0)
 
-        if return_all:
-            # with a flat phase prior l_xc is identical to posterior_xc; prior_xc
-            # is kept for API compatibility (unused by get_inferred_phases).
-            l_xc = posterior_xc
-            prior_xc = nmp(self.normalize_log_dist(self.cell_prior(), method=method))
-            return (posterior_xc, l_xc, prior_xc, log_mle_c)
-
-        else:
-            return posterior_xc
+        return posterior_xc, log_mle_c
 
     def get_inferred_phases(
         self, y, y_u=None, method="sum", counts=None, n_theta=None, cell_chunk=None
@@ -1098,14 +1181,8 @@ class Scritmo(nn.Module, UnsplicedMixin):
         it also stores the posterior mean, std and var as attributes
         """
 
-        posterior_xc, l_xc, prior_xc, log_mle_c = self.get_phase_posteriors(
-            y,
-            y_u=y_u,
-            method=method,
-            return_all=True,
-            counts=counts,
-            n_theta=n_theta,
-            cell_chunk=cell_chunk,
+        posterior_xc, log_mle_c = self._phase_posteriors(
+            y, y_u, method, counts, n_theta, cell_chunk
         )
         phi_post = self.posterior_grid(posterior_xc.shape[0])
         post_mean_c, post_var_c, post_std_c = compute_posterior_statistics(
